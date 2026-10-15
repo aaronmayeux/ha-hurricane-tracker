@@ -55,6 +55,10 @@ class HurricaneWatchWarningBinarySensor(_HurricaneBinary):
     NHC-only: GDACS provides no watch/warning segments, so this reads off for GDACS
     storms and when clear. Not home-specific -- it reflects whether the storm has
     any NHC watch/warning in effect, the automatable signal we actually have.
+
+    Unknown (None) when NHC issued the advisory with no forecast GIS (noCone,
+    issue #6): no watch/warning segments were published, so "off" would be an
+    all-clear we can't confirm.
     """
 
     _attr_name = "Watch or warning"
@@ -67,7 +71,11 @@ class HurricaneWatchWarningBinarySensor(_HurricaneBinary):
     @property
     def is_on(self):
         s = self._primary()
-        return bool(s.get("ww")) if s else False
+        if not s:
+            return False
+        if s.get("noCone") and not s.get("ww"):
+            return None
+        return bool(s.get("ww"))
 
     @property
     def extra_state_attributes(self):

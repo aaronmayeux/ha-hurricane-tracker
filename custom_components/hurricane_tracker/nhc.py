@@ -707,12 +707,65 @@ def parse_besttrack_wind_points(zb):
     return out
 
 
-def fetch_storm_geometry(storm):
-    """Fetch + parse one storm's forecast (and best-track) GIS. Blocking."""
-    fz = _adv_zip_url(storm)
-    if not fz:
+# CurrentStorms.json `classification` -> the plain name the forecast GIS would
+# carry in TCDVLP. Only used when there is no GIS to read it from.
+_CLASS_NAME = {
+    "HU": "Hurricane", "TS": "Tropical Storm", "TD": "Tropical Depression",
+    "STS": "Subtropical Storm", "STD": "Subtropical Depression",
+    "PTC": "Potential Tropical Cyclone", "PC": "Post-Tropical Cyclone",
+}
+
+
+def _no_cone_forecast(storm):
+    """Stand-in for parse_forecast() when NHC lists the storm with NO forecast
+    GIS (trackCone null -- issue #6, AL09 2026 adv 019). Same schema, built from
+    CurrentStorms.json alone: no cone, no forecast track, no watch/warning
+    segments, and ONE tau-0 point at the current position carrying the advisory
+    intensity, so the card still draws the current-position dot and the data bar
+    still reads category / wind / pressure. Flagged noCone so the card can say
+    why there is no cone. None when the storm has no usable position."""
+    lat, lng = _storm_pos(storm)
+    if lat is None or lng is None:
         return None
-    fdata = parse_forecast(http_get(fz, binary=True))
+    cls = (storm.get("classification") or "").strip().upper()
+    wind = _num(storm.get("intensity"))
+    pub = storm.get("publicAdvisory")
+    adv = pub.get("advNum") if isinstance(pub, dict) else None
+    return {
+        "cone": [], "fcstTrack": [], "ww": [],
+        "points": [{
+            "lng": round(lng, 4), "lat": round(lat, 4),
+            "label": "", "type": cls,
+            "cat": cat_from(cls, None, wind),
+            "wind": _round(wind), "gust": None,
+            "mslp": _round(storm.get("pressure")),
+            "dir": _round(storm.get("movementDir")),
+            "spd": _round(storm.get("movementSpeed")),
+            "tau": 0.0,
+        }],
+        "name": (storm.get("name") or "").strip(),
+        "type": _CLASS_NAME.get(cls, cls),
+        # CurrentStorms zero-pads ("019", "019A"); the GIS ADVISNUM the cone
+        # path reads does not ("19") -- match it so the card reads the same.
+        "advisory": str(adv or "").strip().lstrip("0") or ("0" if adv else ""),
+        "noCone": True,
+    }
+
+
+def fetch_storm_geometry(storm):
+    """Fetch + parse one storm's forecast (and best-track) GIS. Blocking.
+
+    A storm listed with no trackCone zip is NOT a failure -- NHC does this on
+    some advisories (issue #6). It bakes from CurrentStorms.json alone via
+    _no_cone_forecast, and still picks up the best track and current wind field
+    below when those are published."""
+    fz = _adv_zip_url(storm)
+    if fz:
+        fdata = parse_forecast(http_get(fz, binary=True))
+    else:
+        fdata = _no_cone_forecast(storm)
+        if fdata is None:
+            return None
     past = []
     past_wind = {}
     bz = _besttrack_zip_url(storm)

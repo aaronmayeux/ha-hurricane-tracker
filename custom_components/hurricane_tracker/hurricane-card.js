@@ -1581,7 +1581,10 @@ function buildConeSvg(st, cfg, models, prefs, lay, layoutPrefs) {
       if (active.length) {
         active.sort((a, b) => WW_ORDER.indexOf(a) - WW_ORDER.indexOf(b));
         for (const k of active) rows.push([WW_LABEL[k] || k, WW_COLOR[k]]);
-      } else {
+      } else if (!st.noCone) {
+        // A no-cone advisory ships no watch/warning GIS either, so an empty
+        // list there means "unknown", not "none" -- never claim an all-clear
+        // we haven't confirmed. The no-cone note below covers it.
         rows.push(["No coastal warnings in effect", null]);
       }
     }
@@ -1593,6 +1596,12 @@ function buildConeSvg(st, cfg, models, prefs, lay, layoutPrefs) {
       rows.push(["No current wind field data", null]);
     if (swathNote)
       rows.push(["No swath data available", null]);
+    // NHC issued this advisory with no forecast GIS (issue #6): the storm draws
+    // as its current-position dot only. Say so, or a missing cone reads as a
+    // broken card. Pushed LAST on purpose -- the surge branch above keys its
+    // loading/unavailable note off an empty `rows`.
+    if (st.noCone)
+      rows.push(["No forecast cone this advisory", null]);
     if (rows.length) {
       // Swatchless notes ("No current storm surge data", "No coastal warnings
       // in effect") are right-justified: no 18px swatch slot in the box, text

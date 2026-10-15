@@ -20,6 +20,7 @@ import struct
 from .const import (
     BASIN_NAME,
     CITY_DOT_CAP,
+    NO_CONE_FRAME_DEG,
     POP_GRID_CAP,
     POP_GRID_MIN_POP,
     POP_GRID_START_DIV,
@@ -1056,7 +1057,19 @@ def assemble_payload(storm, fdata, home_lat, home_lon, units):
     past = fdata.get("pastTrack") or []
     points = fdata.get("points") or []
 
-    bbox = compute_bbox(cone, fcst, past)
+    if cone or fcst:
+        bbox = compute_bbox(cone, fcst, past)
+    else:
+        # No-cone advisory (nhc._no_cone_forecast, issue #6): nothing to frame
+        # on but the current position and the past track. Pad the current point
+        # out to a regional window -- compute_bbox's own minimum would frame a
+        # lone dot at a few degrees. `points` is already in the storm's frame.
+        frame = list(past)
+        p0 = points[0] if points else {}
+        if p0.get("lng") is not None and p0.get("lat") is not None:
+            d = NO_CONE_FRAME_DEG
+            frame += [[p0["lng"] - d, p0["lat"] - d], [p0["lng"] + d, p0["lat"] + d]]
+        bbox = compute_bbox([], [], frame)
     if not bbox:
         return None
 
@@ -1295,6 +1308,9 @@ def assemble_payload(storm, fdata, home_lat, home_lon, units):
         "home": [home_lon, home_lat],
         "cur": [cur_lng, cur_lat] if cur_lng is not None else None,
         "cone": cone,
+        # True when NHC issued this advisory with no forecast GIS -- the card
+        # notes it so a missing cone isn't read as a broken one.
+        "noCone": bool(fdata.get("noCone")),
         "fcstTrack": fcst,
         "pastTrack": past,
         "points": points,

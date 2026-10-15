@@ -207,6 +207,16 @@ WW_ISLAND_DIST_DEG = 0.145   # ~10 mi
 # same physical length on screen (consistent zoom).
 PAST_MILES = 110
 
+# --- no-cone advisories -----------------------------------------------------
+# NHC can list a storm in CurrentStorms.json with a current advisory but NO
+# forecast GIS (trackCone / forecastTrack / watchesWarnings all null) -- reported
+# on AL09 2026 adv 019 (issue #6). That is a normal state, not a fetch failure:
+# the storm is baked from its CurrentStorms position + intensity alone and
+# flagged noCone. With no cone or forecast track to frame on, the map frames on
+# the current position padded this many degrees each way (plus any past track),
+# so a lone dot reads at regional scale instead of street level.
+NO_CONE_FRAME_DEG = 7.0
+
 # --- bake-cache persistence -------------------------------------------------
 # The per-storm bake cache (coordinator._bake_cache) is persisted to HA's
 # .storage so an HA restart DURING a feed outage doesn't wake up blind -- the

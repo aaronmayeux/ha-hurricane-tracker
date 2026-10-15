@@ -66,6 +66,32 @@ def test_parse_forecast(forecast_zip):
     assert isinstance(fd["advisory"], str)
 
 
+# --- no-cone advisory (issue #6) ---------------------------------------------
+def test_no_cone_forecast(storm):
+    s = dict(storm, trackCone=None)
+    fd = nhc._no_cone_forecast(s)
+    assert fd["noCone"] is True
+    assert fd["cone"] == [] and fd["fcstTrack"] == [] and fd["ww"] == []
+    assert len(fd["points"]) == 1
+    p0 = fd["points"][0]
+    assert p0["tau"] == 0.0 and p0["cat"]
+    assert p0["lat"] == round(float(storm["latitudeNumeric"]), 4)
+    assert p0["lng"] == round(float(storm["longitudeNumeric"]), 4)
+    assert fd["name"] == (storm.get("name") or "").strip()
+    # same keys parse_forecast emits, so geometry.py needs no special case
+    assert {"cone", "fcstTrack", "points", "ww", "name", "type", "advisory"} <= set(fd)
+
+
+def test_no_cone_forecast_advisory_unpadded(storm):
+    s = dict(storm, trackCone=None, publicAdvisory={"advNum": "019A"})
+    assert nhc._no_cone_forecast(s)["advisory"] == "19A"
+
+
+def test_no_cone_forecast_needs_a_position(storm):
+    s = dict(storm, trackCone=None, latitudeNumeric=None)
+    assert nhc._no_cone_forecast(s) is None
+
+
 def test_parse_besttrack(best_track_zip):
     track = nhc.parse_besttrack(best_track_zip)
     assert len(track) >= 2

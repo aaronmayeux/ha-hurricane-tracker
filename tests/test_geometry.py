@@ -100,6 +100,45 @@ def test_assemble_payload_smoke(storm, forecast_zip, best_track_zip):
     names = {p["name"] for p in places}
     assert "Iztapalapa" not in names   # boroughs gone
     assert names & {"Los Angeles", "Mexico City", "San Diego", "Tijuana"}
+    assert payload.get("noCone") is False   # a normal advisory is never flagged
+
+
+# --- no-cone advisory (issue #6) ---------------------------------------------
+# NHC listed AL09 2026 adv 019 with trackCone null. That used to raise "empty
+# geometry" every poll and mark NHC as a failed source. It must bake: the
+# current-position dot, the past track, a regional frame, and the noCone flag.
+def _strip_cone(storm):
+    s = dict(storm)
+    for k in ("trackCone", "forecastTrack", "watchesWarnings"):
+        s[k] = None
+    return s
+
+
+def test_assemble_payload_no_cone(storm, best_track_zip):
+    from hurricane_tracker.const import NO_CONE_FRAME_DEG
+    s = _strip_cone(storm)
+    fd = nhc._no_cone_forecast(s)
+    fd["pastTrack"] = nhc.parse_besttrack(best_track_zip)
+    payload = geometry.assemble_payload(s, fd, 34.0, -118.0, "mi")
+    assert isinstance(payload, dict) and payload["ok"]
+    assert payload["noCone"] is True
+    assert payload["cone"] == [] and payload["fcstTrack"] == []
+    assert len(payload["points"]) == 1 and payload["points"][0]["tau"] == 0.0
+    bbox = payload["bbox"]
+    assert bbox and len(bbox) == 4
+    # regional frame around the dot, not compute_bbox's few-degree minimum
+    assert bbox[2] - bbox[0] >= 2 * NO_CONE_FRAME_DEG
+    lng, lat = payload["points"][0]["lng"], payload["points"][0]["lat"]
+    assert bbox[0] < lng < bbox[2] and bbox[1] < lat < bbox[3]
+    assert payload["meta"]["wind"] is not None   # data bar still has intensity
+
+
+def test_assemble_payload_no_cone_no_past_track(storm):
+    # Best track can be missing too -- the current position alone must frame.
+    s = _strip_cone(storm)
+    fd = nhc._no_cone_forecast(s)
+    payload = geometry.assemble_payload(s, fd, 34.0, -118.0, "mi")
+    assert payload and payload["bbox"] and payload["noCone"] is True
 
 
 # --- antimeridian ------------------------------------------------------------
