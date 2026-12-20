@@ -201,12 +201,21 @@ def _register_ws(hass: HomeAssistant) -> None:
         store = hass.data.get(DOMAIN) or {}
         return next(iter(store.values()), None)
 
-    @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/data"})
+    @websocket_api.websocket_command({
+        vol.Required("type"): f"{DOMAIN}/data",
+        # The `ts` of the payload the card already holds. Same poll -> a tiny
+        # "unchanged" answer instead of re-sending every storm's map.
+        vol.Optional("since"): vol.Coerce(int),
+    })
     @callback
     def _ws_data(hass, connection, msg):
         coordinator = _coordinator()
         payload = None
         if coordinator is not None:
+            since = msg.get("since")
+            if since is not None and (coordinator.data or {}).get("ts") == since:
+                connection.send_result(msg["id"], {"unchanged": True})
+                return
             payload = {
                 "data": coordinator.data,
                 "last_success": coordinator.last_update_success,

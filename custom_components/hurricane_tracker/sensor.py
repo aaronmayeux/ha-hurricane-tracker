@@ -22,6 +22,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, UNIT_KM
 from .coordinator import HurricaneCoordinator
+from .geometry import storm_summaries
 
 _REASON_STATE = {
     "clear": "clear",
@@ -124,6 +125,7 @@ class HurricaneSensor(_HurricaneEntity):
             "closest_approach_hours": m.get("cpaHours"),
             "basin": m.get("basinName"),
             "advisory": storms[0].get("advisory"),
+            "storms": storm_summaries(storms),
         }
         # GDACS-only: GDACS's own official alert tier + affected countries.
         # Absent for NHC storms (no _gdacs handle), so only surface when present.

@@ -13,9 +13,15 @@ bake is cached by storm id; if a later poll fails to bake that same storm, we se
 the last-good payload flagged `stale` (with the bake time) instead of dropping it.
 A slightly old cone beats a vanished hurricane. Cache entries age out after
 CACHE_MAX_AGE_MS so a genuinely-gone storm doesn't linger.
+
+The storm LIST gets the same treatment (_list_source): GDACS's list endpoint
+times out or errors a few times a day, and one miss used to take every storm
+outside the NHC basins off the card until the next poll. A failed list is
+retried once, then the last good list from that source stands in.
 """
 from __future__ import annotations
 
+import json
 import logging
 import time
 from collections import OrderedDict
@@ -84,19 +90,53 @@ class _CacheStore(Store):
         return {"entries": {}}
 
 
+# One quick retry for a failed storm list before falling back to the last good
+# one. Most GDACS list failures are a single dropped or timed-out request.
+LIST_RETRY_DELAY_S = 3
+
+
+def _list_source(name, fetch, lists, now_ms, errors):
+    """Storms from one provider's list, riding out a failed fetch.
+
+    `lists` is {source: {"storms": [...], "ts": epoch_ms}}, kept by the
+    coordinator across polls. A failure is ALWAYS recorded in `errors`, even when
+    the last good list covers for it: an old EMPTY list must never turn "we can't
+    see" into "all clear" (see the reason logic in _build)."""
+    for attempt in (0, 1):
+        try:
+            storms = fetch()
+            lists[name] = {"storms": storms, "ts": now_ms}
+            return storms
+        except Exception as err:  # one source down shouldn't blind the other
+            if attempt == 0:
+                time.sleep(LIST_RETRY_DELAY_S)
+                continue
+            _LOGGER.warning("hurricane_tracker: %s fetch failed: %s", name, err)
+    errors.append(name)
+    last = lists.get(name)
+    if last and now_ms - last["ts"] <= CACHE_MAX_AGE_MS:
+        return last["storms"]
+    return []
+
+
+def _nhc_list():
+    return (json.loads(nhc.http_get(CURRENT_STORMS_URL)) or {}).get("activeStorms") or []
+
+
 def _build(home_lat, home_lon, basin, units, storm_filter, range_mi=None,
-           cache=None):
+           cache=None, lists=None):
     """Blocking pipeline: fetch (NHC + GDACS) -> merge/dedupe -> select -> bake.
     Returns the coordinator data dict. Runs inside an executor.
 
     `cache` is the coordinator's per-storm bake cache {id: {payload, ts}}, passed
     in so it survives across polls. Mutated in place: fresh bakes overwrite,
     stale-but-usable entries are served on failure, expired entries are pruned.
+    `lists` is the matching last-good storm list per source (see _list_source).
     """
-    import json
-
     if cache is None:
         cache = {}
+    if lists is None:
+        lists = {}
     now_ms = int(time.time() * 1000)
 
     if _dev_mock is not None and getattr(_dev_mock, "ENABLED", False):
@@ -104,24 +144,13 @@ def _build(home_lat, home_lon, basin, units, storm_filter, range_mi=None,
         if mock:
             return mock
 
-    active = []
     errors = []
     # NHC: Atlantic + E/Central Pacific, native cone.
-    try:
-        raw = nhc.http_get(CURRENT_STORMS_URL)
-        active += (json.loads(raw) or {}).get("activeStorms") or []
-    except Exception as err:  # one source down shouldn't blind the other
-        _LOGGER.warning("hurricane_tracker: NHC fetch failed: %s", err)
-        errors.append("NHC")
+    active = list(_list_source("NHC", _nhc_list, lists, now_ms, errors))
     # GDACS: rest of the world. Drop any GDACS storm sitting in an NHC basin so
     # NHC's official cone wins there (dedupe).
-    try:
-        gstorms = [s for s in gdacs.list_storms()
-                   if nhc.storm_basin(s) not in NHC_BASINS]
-        active += gstorms
-    except Exception as err:
-        _LOGGER.warning("hurricane_tracker: GDACS fetch failed: %s", err)
-        errors.append("GDACS")
+    active += [s for s in _list_source("GDACS", gdacs.list_storms, lists, now_ms, errors)
+               if nhc.storm_basin(s) not in NHC_BASINS]
 
     selected = nhc.select_storms(active, home_lat, home_lon, basin,
                                  storm_filter, range_mi)
@@ -288,6 +317,7 @@ class HurricaneCoordinator(DataUpdateCoordinator):
         )
         self.entry = entry
         self._bake_cache = {}   # {storm_id: {"payload": .., "ts": epoch_ms}}
+        self._list_cache = {}   # {source: {"storms": [..], "ts": epoch_ms}}
         self._store = _CacheStore(hass, CACHE_STORAGE_VERSION, CACHE_STORAGE_KEY)
         # On-demand layer platform (layers.py). layer_meta: per-storm fetch
         # inputs, refreshed every poll. layer_cache: served layer results,
@@ -374,7 +404,7 @@ class HurricaneCoordinator(DataUpdateCoordinator):
         try:
             result = await self.hass.async_add_executor_job(
                 _build, cfg["lat"], cfg["lon"], cfg["basin"], cfg["units"],
-                cfg["filter"], range_mi, self._bake_cache,
+                cfg["filter"], range_mi, self._bake_cache, self._list_cache,
             )
         except Exception as err:
             raise UpdateFailed(f"update failed: {err}") from err

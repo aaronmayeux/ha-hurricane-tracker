@@ -1323,3 +1323,24 @@ def assemble_payload(storm, fdata, home_lat, home_lon, units):
         "popGrid": pop_grid,
         "meta": meta,
     }
+
+
+def storm_summaries(storms):
+    """One small dict per shown storm, nearest/most threatening first, for the
+    `storms` attribute. Scalars only: no geometry ever rides an attribute."""
+    out = []
+    for s in storms:
+        m = s.get("meta") or {}
+        out.append({
+            "name": m.get("name"),
+            "category": m.get("cat"),
+            "classification": m.get("type"),
+            "wind": m.get("wind"),
+            "wind_unit": m.get("windUnit"),
+            "movement": m.get("moveText"),
+            "distance": m.get("dist"),
+            "distance_unit": m.get("distUnit"),
+            "basin": m.get("basinName"),
+            "stale": bool(s.get("stale")),
+        })
+    return out

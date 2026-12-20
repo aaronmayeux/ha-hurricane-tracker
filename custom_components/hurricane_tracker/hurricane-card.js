@@ -66,6 +66,7 @@ const IMAGERY_DEFS = `<defs><filter id="extract-clouds" color-interpolation-filt
   + `<feComposite in="SourceGraphic" in2="huMask2" operator="in"/>`
   + `</filter></defs>`;
 const REFRESH_MS = 5 * 60 * 1000;   // re-pull at most every 5 min (coordinator polls every 30)
+const BASE_CACHE_MAX = 3;            // painted map layers kept for reuse (see _baseNode)
 const VBW = 800, VBH = 600;
 /* Hard floor for the side rail (v0.2.6 Phase 2 keeps this from the Pass 3
  * solver). Below this width a 240px column leaves a map too small to read, so
@@ -647,6 +648,23 @@ function samplePoly(pts, step) {
   if (pts.length) out.push(pts[pts.length - 1]);
   return out;
 }
+/* DERIVED BASEMAP MEMO. Everything computed from a storm's basemap (path
+ * strings, projected land, the mileage ruler's blocked cells) depends only on
+ * the geometry and the frame it is projected into, yet it used to be rebuilt on
+ * EVERY render -- every toggle, pager tap and poll re-walked tens of thousands
+ * of points. Keyed weakly on the geo object, so it dies with the payload. */
+const GEO_MEMO = new WeakMap();
+const SCALE_CELL = 8;
+const addCells = (cells, pts) => {
+  for (const p of pts) cells.add(Math.floor(p[0] / SCALE_CELL) + "," + Math.floor(p[1] / SCALE_CELL));
+};
+function geoMemo(geo, bbox, name, make) {
+  const key = bbox.join(",");
+  let m = GEO_MEMO.get(geo);
+  if (!m || m.key !== key) { m = { key, v: {} }; GEO_MEMO.set(geo, m); }
+  if (!(name in m.v)) m.v[name] = make();
+  return m.v[name];
+}
 function thinLabels(jobs) {
   if (jobs.length <= 2) return jobs.slice();
   const kept = [jobs[0]]; let lastKept = jobs[0];
@@ -1005,7 +1023,7 @@ function niceMiles(pxPerMile) {
  * at box centers (their EDGES ride the sampled-line grid, so a shoreline
  * straddle is still caught). `blockPts` = everything stroked or dotted,
  * pre-sampled to px and hashed into a coarse occupancy grid. */
-function scaleAxes(bbox, proj, geo, boxes, conePx, blockPts) {
+function scaleAxes(bbox, proj, geo, boxes, conePx, blockPts, geoCells) {
   const midLng = (bbox[0] + bbox[2]) / 2, midLat = (bbox[1] + bbox[3]) / 2;
   const [, ya] = proj(midLng, midLat);
   const [, yb] = proj(midLng, midLat + 1);
@@ -1014,7 +1032,7 @@ function scaleAxes(bbox, proj, geo, boxes, conePx, blockPts) {
   const step = niceMiles(pxPerMile), stepPx = step * pxPerMile;
   if (stepPx < 44) return null;
 
-  const landPx = ((geo && geo.land) || []).map((part) => part.map((c) => proj(c[0], c[1])));
+  const landPx = geoMemo(geo, bbox, "land|px", () => (geo.land || []).map((part) => projectPart(proj, part)));
   // Per-polygon AABBs: most probes are over open water, so a bbox reject
   // skips the expensive pointInPoly walk for nearly every land part.
   const landBB = landPx.map((poly) => {
@@ -1025,9 +1043,9 @@ function scaleAxes(bbox, proj, geo, boxes, conePx, blockPts) {
     }
     return [x1, y1, x2, y2];
   });
-  const CELL = 8, lineCells = new Set();
-  for (const p of blockPts || [])
-    lineCells.add(((Math.floor(p[0] / CELL)) + "," + (Math.floor(p[1] / CELL))));
+  const CELL = SCALE_CELL, lineCells = new Set();
+  addCells(lineCells, blockPts || []);
+  const cellSets = [lineCells, ...(geoCells || [])];
   const OFF = 16;
 
   let memoKey = null, memoRes = null;   // _fitOverlays re-runs with unchanged slack constantly
@@ -1060,7 +1078,7 @@ function scaleAxes(bbox, proj, geo, boxes, conePx, blockPts) {
       const gx2 = Math.floor(x2 / CELL), gy2 = Math.floor(y2 / CELL);
       for (let gx = Math.floor(x1 / CELL); gx <= gx2; gx++)
         for (let gy = Math.floor(y1 / CELL); gy <= gy2; gy++)
-          if (lineCells.has(gx + "," + gy)) return false;
+          if (cellSets.some((c) => c.has(gx + "," + gy))) return false;
       return true;
     };
 
@@ -1213,15 +1231,16 @@ function buildConeSvg(st, cfg, models, prefs, lay, layoutPrefs) {
   // state/coast lines, so borders stay readable through the opaque fill
   // (Aaron, on glass 2026-07-21).
   const baseFill = [], baseLines = [];
-  if (cfg.show_land !== false)
-    for (const part of (st.geo && st.geo.land) || [])
-      if (part.length >= 3) baseFill.push(`<path class="hu-land" d="${basePath(proj, part, true, smooth)}"/>`);
-  if (cfg.show_states !== false)
-    for (const part of (st.geo && st.geo.states) || [])
-      if (part.length >= 2) baseLines.push(`<path class="hu-state" d="${basePath(proj, part, false, false)}"/>`);   // political borders drawn straight (never curve-smoothed)
-  if (cfg.show_coast !== false)
-    for (const part of (st.geo && st.geo.coast) || [])
-      if (part.length >= 2) baseLines.push(`<path class="hu-coast" d="${basePath(proj, part, false, smooth)}"/>`);
+  const geo = st.geo || {};
+  // One string per basemap layer, memoized (see geoMemo).
+  const geoPaths = (layer, cls, minPts, closed, curved) =>
+    geoMemo(geo, st.bbox, `${layer}|${curved}`, () => (geo[layer] || [])
+      .filter((part) => part.length >= minPts)
+      .map((part) => `<path class="${cls}" d="${basePath(proj, part, closed, curved)}"/>`).join(""));
+  if (cfg.show_land !== false) baseFill.push(geoPaths("land", "hu-land", 3, true, smooth));
+  // political borders drawn straight (never curve-smoothed)
+  if (cfg.show_states !== false) baseLines.push(geoPaths("states", "hu-state", 2, false, false));
+  if (cfg.show_coast !== false) baseLines.push(geoPaths("coast", "hu-coast", 2, false, smooth));
 
   // Phase 3 wind field: nested semi-transparent fills (34/50/64 kt), theme text
   // color, no outline/legend. Overlap stacks alpha so the core reads brighter.
@@ -1293,6 +1312,11 @@ function buildConeSvg(st, cfg, models, prefs, lay, layoutPrefs) {
   const ctxCities = [];
   const gridDots = [];
   let gridPts = null;   // [x, y, pop] px points for the in-cone impact sum
+  // E5 population impact: the mapped-place population inside the forecast cone
+  // (Population mode only). An undercount by construction -- the basemap only
+  // carries places >= 5k (GeoNames cities5000) -- so the data bar labels it
+  // "mapped cities". null = no cone or mode off.
+  let popImpact = null;
   if (dotsCities && st.places && st.places.length) {
     for (const p of st.places.slice(0, CITY_DOT_DRAW)) {
       const [x, y] = proj(normLng(p.lng), p.lat);
@@ -1302,26 +1326,41 @@ function buildConeSvg(st, cfg, models, prefs, lay, layoutPrefs) {
   if (dotsPop) {
     const grid = (st.popGrid && st.popGrid.length)
       ? st.popGrid : (st.places || []).map((p) => [p.lng, p.lat, p.pop]);
+    // Same memo as the basemap: the fade walks the cone once per place (up to a
+    // few thousand), which was the single slowest part of a redraw. Dots, sample
+    // points and the in-cone total all come from one payload, so one entry.
     if (grid.length) {
-      const rOf = popScaler(grid.map((g) => g[2]));
-      // Fade reference: the cone polygon (projected path incl. uncertainty);
-      // no cone -> the forecast track line; neither -> no fade (all dots).
-      let fadePoly = conePx.length >= 3 ? conePx
-        : (st.fcstTrack && st.fcstTrack.length >= 2)
-          ? st.fcstTrack.map((c) => proj(c[0], c[1])) : null;
-      const s2 = 2 * POP_FADE_SIGMA * POP_FADE_SIGMA;
-      gridPts = [];
-      for (const [lng, lat, pop] of grid) {
-        const [x, y] = proj(normLng(lng), lat);
-        gridPts.push([x, y, pop]);
-        let a = POP_BASE_ALPHA;
-        if (fadePoly) {
-          const d = distToPoly(x, y, fadePoly);
-          a = POP_BASE_ALPHA * Math.exp(-(d * d) / s2);
-          if (a < POP_ALPHA_MIN) continue;   // invisible -> skip the node
+      const pop = geoMemo(st.popGrid && st.popGrid.length ? st.popGrid : st.places, st.bbox, "pop", () => {
+        const gridDots = [], gridPts = [];
+        const rOf = popScaler(grid.map((g) => g[2]));
+        // Fade reference: the cone polygon (projected path incl. uncertainty);
+        // no cone -> the forecast track line; neither -> no fade (all dots).
+        let fadePoly = conePx.length >= 3 ? conePx
+          : (st.fcstTrack && st.fcstTrack.length >= 2)
+            ? st.fcstTrack.map((c) => proj(c[0], c[1])) : null;
+        const s2 = 2 * POP_FADE_SIGMA * POP_FADE_SIGMA;
+        for (const [lng, lat, pop] of grid) {
+          const [x, y] = proj(normLng(lng), lat);
+          gridPts.push([x, y, pop]);
+          let a = POP_BASE_ALPHA;
+          if (fadePoly) {
+            const d = distToPoly(x, y, fadePoly);
+            a = POP_BASE_ALPHA * Math.exp(-(d * d) / s2);
+            if (a < POP_ALPHA_MIN) continue;   // invisible -> skip the node
+          }
+          gridDots.push(`<circle class="hu-popdot" cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${rOf(pop).toFixed(1)}" opacity="${a.toFixed(2)}"/>`);
         }
-        gridDots.push(`<circle class="hu-popdot" cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${rOf(pop).toFixed(1)}" opacity="${a.toFixed(2)}"/>`);
-      }
+        let impact = null;
+        if (conePx.length >= 3) {
+          impact = 0;
+          for (const [gx, gy, gp] of gridPts)
+            if (pointInPoly(gx, gy, conePx)) impact += gp || 0;
+        }
+        return { dots: gridDots.join(""), pts: gridPts, impact };
+      });
+      gridDots.push(pop.dots);
+      gridPts = pop.pts;
+      popImpact = pop.impact;
     }
   }
 
@@ -1626,16 +1665,6 @@ function buildConeSvg(st, cfg, models, prefs, lay, layoutPrefs) {
     }
   }
 
-  // E5 population impact: sum the mapped-place population inside the forecast
-  // cone (Population mode only). An undercount by construction -- the basemap
-  // only carries places >= 5k (GeoNames cities5000) -- so the data bar labels
-  // it "mapped cities".
-  let popImpact = null;
-  if (gridPts && conePx.length >= 3) {
-    popImpact = 0;
-    for (const [gx, gy, gp] of gridPts)
-      if (pointInPoly(gx, gy, conePx)) popImpact += gp || 0;
-  }
   /* Blockers for the mileage axes that AREN'T keep-out boxes and aren't the
    * cone/land fills scaleAxes tests itself: every stroked line and dot on the
    * map, sampled to px. Land, text, cone, lines, legends and notes all outrank
@@ -1652,12 +1681,17 @@ function buildConeSvg(st, cfg, models, prefs, lay, layoutPrefs) {
     for (const seg of st.ww || [])
       if (seg.coords && seg.coords.length >= 2)
         addPts(samplePoly(projectPart(proj, seg.coords), 6));
-  if (cfg.show_coast !== false)
-    for (const part of (st.geo && st.geo.coast) || [])
-      if (part.length >= 2) addPts(samplePoly(part.map((c) => proj(c[0], c[1])), 6));
-  if (cfg.show_states !== false)
-    for (const part of (st.geo && st.geo.states) || [])
-      if (part.length >= 2) addPts(samplePoly(part.map((c) => proj(c[0], c[1])), 6));
+  // Coast + borders are by far the biggest blockers and never change for a given
+  // payload, so their grid cells are memoized rather than re-sampled per render.
+  const geoCells = [];
+  for (const [on, layer] of [[cfg.show_coast, "coast"], [cfg.show_states, "states"]])
+    if (on !== false && cfg.show_scale !== false)
+      geoCells.push(geoMemo(geo, st.bbox, `${layer}|cells`, () => {
+        const cells = new Set();
+        for (const part of geo[layer] || [])
+          if (part.length >= 2) addCells(cells, samplePoly(projectPart(proj, part), 6));
+        return cells;
+      }));
   if (windSrc && windSrc.length)
     for (const w of windSrc)
       for (const ring of w.rings || [])
@@ -1675,7 +1709,7 @@ function buildConeSvg(st, cfg, models, prefs, lay, layoutPrefs) {
   const scaleBoxes = keepOut.concat(keepScreen,
     [{ x1: VBW - 120, y1: 0, x2: VBW, y2: 58, anch: "tr" }]);
   const scaleEmit = (cfg.show_scale !== false)
-    ? scaleAxes(st.bbox, proj, st.geo, scaleBoxes, conePx, scaleBlockPts) : null;
+    ? scaleAxes(st.bbox, proj, geo, scaleBoxes, conePx, scaleBlockPts, geoCells) : null;
   const scale = scaleEmit ? scaleEmit(0, 0) : [];
 
   // E6 label-engine context: everything layoutZoomLabels needs to re-place the
@@ -1696,9 +1730,15 @@ function buildConeSvg(st, cfg, models, prefs, lay, layoutPrefs) {
   };
   const zl0 = layoutZoomLabels(ctx, { s: 1, tx: 0, ty: 0 });
 
-  // Two sibling groups. hu-pan holds the GEOGRAPHIC layers (basemap, wind wash,
-  // cone/track/ww) -- these scale honestly, so pan/zoom is a transform on this
-  // group alone. The forecast dots + on-dot time labels ride hu-pan too but hold
+  // TWO SVGs, stacked, same viewBox (v0.2.12 performance split). The BASE svg
+  // holds the heavy geography (imagery, land, surge, coast/borders, wind,
+  // population dots): up to ~850 KB of path data that never changes during a
+  // gesture. It sits in its own HTML box so a pan/zoom is a compositor-only CSS
+  // transform (see _setupPanZoom) -- inside one svg, the constant-size labels
+  // and the changing scale forced that whole map to be re-drawn on every frame.
+  // The FRONT svg holds everything light. Its two sibling groups: hu-pan holds
+  // the storm geography (cone/track/ww) -- it scales honestly, so pan/zoom is a
+  // transform on that group. The forecast dots + on-dot time labels ride hu-pan too but hold
   // constant on-screen size via their own counter-scaled .hu-zl groups (like the
   // city/region labels), so they don't balloon on zoom-in. The E6 label groups
   // live in hu-pan too: cities
@@ -1713,8 +1753,8 @@ function buildConeSvg(st, cfg, models, prefs, lay, layoutPrefs) {
   // + zoom ceiling off the DOM. Returns {svg, ctx}: the card stashes ctx for the
   // engine's re-runs.
   // v0.2.7 stacking: land fill -> surge -> border strokes -> wind -> the rest.
-  const panGroup = [...imageryEls, ...baseFill, ...surgeLayer, ...baseLines, ...windLayer, ...gridDots,
-    `<g class="hu-zl-cities">${zl0.cities}</g>`, ...storm,
+  const baseGroup = [...imageryEls, ...baseFill, ...surgeLayer, ...baseLines, ...windLayer, ...gridDots];
+  const panGroup = [`<g class="hu-zl-cities">${zl0.cities}</g>`, ...storm,
     `<g class="hu-zl-regions">${zl0.regions}</g>`];
   // Screen-space furniture re-anchors to the VISIBLE edges (._fitOverlays):
   // a cluster carries data-anch letters (l/r/t/b) and slides by the letterbox
@@ -1737,13 +1777,14 @@ function buildConeSvg(st, cfg, models, prefs, lay, layoutPrefs) {
   // out/pans -- Session C behavior, their choice. True arbitrary-aspect
   // reprojection stays deferred (spec 12). Screen furniture re-anchors to the
   // visible edges via the data-anch groups + _fitOverlays.
+  const base = `<svg class="hu-base" viewBox="0 0 ${VBW} ${VBH}" preserveAspectRatio="xMidYMid meet" xmlns="http://www.w3.org/2000/svg">`
+    + IMAGERY_DEFS + `<g class="hu-basepan">${baseGroup.join("")}</g></svg>`;
   const svg = `<svg class="hu-svg" viewBox="0 0 ${VBW} ${VBH}" preserveAspectRatio="xMidYMid meet"`
     + ` data-viewbox="${vb}" data-maxscale="${ms}" data-bbox="${(st.bbox || []).join(" ")}" xmlns="http://www.w3.org/2000/svg">`
-    + IMAGERY_DEFS
     + `<g class="hu-pan">${panGroup.join("")}</g>`
     + `<g class="hu-overlays">${overlayGroup.join("")}</g>`
     + `</svg>`;
-  return { svg, ctx, popImpact, scaleEmit };
+  return { svg, base, ctx, popImpact, scaleEmit };
 }
 
 /* The storm's display name + classification tag, e.g. "Elida (TS)". Hoisted out
@@ -2064,7 +2105,13 @@ const STYLE = `
   .hu-tag { font: 600 13px/1 var(--ha-card-header-font-family, inherit); letter-spacing: .08em;
             text-transform: uppercase; color: var(--secondary-text-color); padding: 12px 14px 8px; }
   .hu-conewrap { position: relative; width: 100%; background: var(--hu-bg, var(--primary-background-color)); }
-  .hu-svg { display: block; width: 100%; height: auto; touch-action: none; }
+  .hu-svg { display: block; position: relative; width: 100%; height: auto; touch-action: none; }
+  /* Heavy-geography layer, under the front svg. The wrap clips; the mover is what
+   * a gesture transforms; the svg itself must NOT clip, or the buffered map past
+   * the default frame would be missing while a pan is in flight. */
+  .hu-basewrap { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+  .hu-basemove { position: absolute; inset: 0; transform-origin: 0 0; }
+  .hu-base { display: block; width: 100%; height: 100%; overflow: visible; }
   .hu-svg.hu-zoomable { cursor: grab; }
   .hu-svg.hu-zoomable.hu-grabbing { cursor: grabbing; }
   /* Pan/zoom OFF (gear panel, per-device): restore normal touch scrolling so a
@@ -2430,10 +2477,17 @@ class HurricaneCard extends HTMLElement {
   _fetch() {
     if (!this._hass) return;
     this._initPrefsSync();
-    this._hass.callWS({ type: WS_TYPE }).then((res) => {
+    // `since` lets the backend answer "unchanged" instead of re-sending (and us
+    // re-drawing) several hundred KB: it polls every 30 min, this card every 5.
+    const since = this._data && Number.isFinite(this._data.ts) ? this._data.ts : null;
+    const full = () => this._hass.callWS({ type: WS_TYPE });
+    const req = since == null ? full()
+      // An integration from before `since` rejects the key -> ask the old way.
+      : this._hass.callWS({ type: WS_TYPE, since }).catch(full);
+    req.then((res) => {
+      if (res && res.unchanged) { this._err = false; return; }
       const prevId = this._currentStormId();   // remember which storm the user is on
       this._data = res && res.data ? res.data : null;
-      this._lastOk = res ? res.last_success !== false : true;
       this._err = false;
       // Keep the user on the same storm across a background poll (don't snap to
       // storm 1). Re-find it by id in the new list; fall back to 0 if it's gone.
@@ -2722,7 +2776,7 @@ class HurricaneCard extends HTMLElement {
     if (!this.shadowRoot) this.attachShadow({ mode: "open" });
     const cfg = this._config || {};
     const d = this._data;
-    let body;
+    let body, baseHtml = "";
     // Cleared up front so the message states (Loading / All clear / outage) can
     // never inherit a stale side-rail or pager class from the storm render
     // before them. The storm branch below sets both for real.
@@ -2782,11 +2836,13 @@ class HurricaneCard extends HTMLElement {
       // per-frame geographic test inside _imageryState, not a source gate.
       lay.imagery = this._imageryState(st);
       let svg = "", popImpact = null;
+      baseHtml = "";
       this._labelCtx = null;   // E6: engine context, set only on a successful build
       this._scaleEmit = null;  // mileage-axis emitter, ditto (re-run per layout pass)
       try {
         const built = buildConeSvg(st, cfg, modelState, prefs, lay, this._layoutPrefs);
         svg = built.svg;
+        baseHtml = built.base;
         this._labelCtx = built.ctx;
         this._scaleEmit = built.scaleEmit;
         popImpact = built.popImpact;
@@ -2919,7 +2975,7 @@ class HurricaneCard extends HTMLElement {
       // positioned against -- that is what pins it to one spot on the card
       // regardless of which rail is showing.
       body = `<div class="hu-tag">${tagHtml}</div>
-        <div class="hu-conewrap">${svg}${tools}</div>
+        <div class="hu-conewrap">${baseHtml ? `<div class="hu-basewrap"></div>` : ""}${svg}${tools}</div>
         ${railHtml}${botHtml}${pager}${adv}`;
     } else if (d.reason === "none_matched") {
       const n = d.activeAnywhere || 0;
@@ -2971,6 +3027,8 @@ class HurricaneCard extends HTMLElement {
       if (pOld) this._panelScroll = pOld.scrollTop;
     } else this._panelScroll = 0;
     this.shadowRoot.innerHTML = `<style>${STYLE}</style><ha-card><div class="${wrapCls}" style="${this._styleVars()}">${body}</div></ha-card>`;
+    const baseWrap = baseHtml && this.shadowRoot.querySelector(".hu-basewrap");
+    if (baseWrap) baseWrap.appendChild(this._baseNode(baseHtml));
     // Put the panel back where it was. Synchronous first -- the new DOM is parsed
     // by now, so this usually lands. Then re-asserted once on the next frame: the
     // browser CLAMPS scrollTop to the scrollHeight it knows at assignment time,
@@ -3150,6 +3208,30 @@ class HurricaneCard extends HTMLElement {
     }
   }
 
+  /* The heavy map layer, reused across renders. Every toggle, pager tap, layout
+   * flip and poll rebuilds the shadow DOM; re-parsing ~850 KB of unchanged paths
+   * each time was most of the freeze. The markup itself is the cache key, so a
+   * hit is by definition the same picture. A few are kept so paging between
+   * storms is instant too. Returned at the default view; _setupPanZoom restores
+   * the saved one. */
+  _baseNode(html) {
+    const list = this._bases || (this._bases = []);
+    const i = list.findIndex((b) => b.html === html);
+    let hit = i >= 0 ? list.splice(i, 1)[0] : null;
+    if (!hit) {
+      const node = document.createElement("div");
+      node.className = "hu-basemove";
+      node.innerHTML = html;
+      hit = { html, node };
+    }
+    list.unshift(hit);
+    if (list.length > BASE_CACHE_MAX) list.length = BASE_CACHE_MAX;
+    hit.node.style.transform = hit.node.style.willChange = "";
+    const g = hit.node.querySelector(".hu-basepan");
+    if (g) g.removeAttribute("transform");
+    return hit.node;
+  }
+
   /* ---- Pass 3: dynamic layout (fill-height + auto bar placement) ------------
    * No config, no settings -- measurements decide.
    * FILL: the dashboard imposed a height when the host's box stops tracking the
@@ -3310,7 +3392,13 @@ class HurricaneCard extends HTMLElement {
    * just reveals already-drawn geometry -- no re-fetch, no reprojection, no DOM
    * rebuild. Pointer Events cover mouse drag, touch drag, and two-finger pinch;
    * wheel zooms at the cursor. Transform writes are rAF-batched. Screen-space
-   * overlays hide off-default and return on recenter. */
+   * overlays hide off-default and return on recenter.
+   *
+   * The heavy base layer (v0.2.12) moves differently from the front svg: during a
+   * gesture it gets a CSS transform RELATIVE to the view it was last drawn at, so
+   * the browser just moves an already-painted layer. When the gesture ends the
+   * real view is written into its svg transform and it is drawn once, sharp.
+   * Between the two it can look slightly soft while zooming in. */
   _setupPanZoom() {
     const svg = this.shadowRoot.querySelector(".hu-svg");
     // E6: a pending label re-layout belongs to the previous render's DOM.
@@ -3396,6 +3484,41 @@ class HurricaneCard extends HTMLElement {
     };
     cacheZl();
 
+    const baseMove = this.shadowRoot.querySelector(".hu-basemove");
+    const basePan = baseMove && baseMove.querySelector(".hu-basepan");
+    let drawn = { s: 1, tx: 0, ty: 0 };   // the view the base layer is painted at
+    let baseDirty = false;                // base currently shown via a CSS transform
+    const drawBase = () => {
+      if (!basePan) return;
+      drawn = { s: view.s, tx: view.tx, ty: view.ty };
+      basePan.setAttribute("transform", `translate(${drawn.tx.toFixed(2)} ${drawn.ty.toFixed(2)}) scale(${drawn.s.toFixed(4)})`);
+      baseMove.style.transform = baseMove.style.willChange = "";
+      baseDirty = false;
+    };
+    const moveBase = () => {
+      if (!basePan) return;
+      let r = view.s / drawn.s;
+      // Far from the painted scale: redraw now, so a long zoom never gets very
+      // blurry and a long zoom-out never runs off the painted area.
+      if (r > 2 || r < 0.6) { drawBase(); r = 1; }
+      const dx = view.tx - r * drawn.tx, dy = view.ty - r * drawn.ty;
+      if (!baseDirty && Math.abs(r - 1) < 1e-4 && Math.abs(dx) < 0.01 && Math.abs(dy) < 0.01) return;
+      const w = baseMove.offsetWidth, h = baseMove.offsetHeight;
+      const k = Math.min(w / VBW, h / VBH) || 1;
+      const ox = (w - VBW * k) / 2, oy = (h - VBH * k) / 2;
+      baseMove.style.willChange = "transform";
+      baseMove.style.transform = `translate(${(ox * (1 - r) + dx * k).toFixed(2)}px, ${(oy * (1 - r) + dy * k).toFixed(2)}px) scale(${r.toFixed(5)})`;
+      baseDirty = true;
+    };
+    const settle = () => {
+      if (this._zlTimer) clearTimeout(this._zlTimer);
+      this._zlTimer = setTimeout(() => {
+        this._zlTimer = null;
+        runLabels();
+        if (baseDirty && !pointers.size) drawBase();   // finger still down -> onUp settles
+      }, 150);
+    };
+
     let raf = 0;
     const EPS = 0.001;
     const isDefault = () => view.s <= 1 + EPS && view.s >= 1 - EPS
@@ -3426,8 +3549,8 @@ class HurricaneCard extends HTMLElement {
       const zk = (1 / view.s).toFixed(4);
       for (const n of zlNodes)
         n.el.setAttribute("transform", `translate(${n.ax} ${n.ay}) scale(${zk})`);
-      if (this._zlTimer) clearTimeout(this._zlTimer);
-      this._zlTimer = setTimeout(runLabels, 150);
+      moveBase();
+      settle();
       const def = isDefault();
       overlays && overlays.classList.toggle("hu-hide", !def);
       btn && btn.classList.toggle("hu-show", !def);
@@ -3507,7 +3630,10 @@ class HurricaneCard extends HTMLElement {
       pointers.delete(e.pointerId);
       try { svg.releasePointerCapture(e.pointerId); } catch (_) {}
       if (pointers.size < 2) pinchDist = 0;
-      if (pointers.size === 0) svg.classList.remove("hu-grabbing");
+      if (pointers.size === 0) {
+        svg.classList.remove("hu-grabbing");
+        if (baseDirty) settle();
+      }
     };
     const onWheel = (e) => {
       e.preventDefault();
@@ -3528,7 +3654,7 @@ class HurricaneCard extends HTMLElement {
     // If we restored a non-default view (background poll of the same storm), paint
     // it now so the map comes back exactly where the user left it -- not at default
     // for a frame until the next gesture.
-    if (saved) schedule();
+    if (saved) { clamp(); drawBase(); schedule(); }
   }
 }
 

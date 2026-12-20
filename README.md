@@ -307,6 +307,11 @@ The summary `sensor.hurricane_tracker_storm` carries the details as attributes:
 `category`, `classification`, `wind`, `gust`, `pressure_mb`, `movement`,
 `distance`, `closest_approach`, `closest_approach_hours`, `basin`, and `advisory`.
 
+It also has a `storms` list covering **every** storm the card shows (set *Storms to
+show* and *Which storms* to widen it), closest first. Each entry has `name`,
+`category`, `classification`, `wind`, `wind_unit`, `movement`, `distance`,
+`distance_unit`, `basin` and `stale`.
+
 For storms sourced from GDACS (every basin outside the NHC's), four more
 attributes carry GDACS's own official alert data — absent on NHC storms:
 
